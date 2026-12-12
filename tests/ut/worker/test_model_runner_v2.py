@@ -484,6 +484,7 @@ def test_flashmla_recompute_routes_single_token_prompt_as_decode(monkeypatch, re
 
 def test_capture_model_uses_ascend_context_and_encoder_update_stream():
     runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.speculative_config = None
     manager = SimpleNamespace(update_stream=None)
     runner.model_state = SimpleNamespace(
         supports_mm_inputs=True,
@@ -1338,29 +1339,465 @@ def test_default_model_state_preserves_varlen_capture_query_bound(monkeypatch, p
     assert build.call_args.kwargs["max_query_len"] == expected
 
 
-def test_adaptive_verification_preserves_legacy_dummy_ring_setup(monkeypatch):
+@pytest.mark.parametrize(
+    "profile_only,live_reqs,expected_calibrations,expected_done",
+    [(False, 0, [True], True), (True, 0, [], False), (False, 2, [], True)],
+)
+def test_capture_scopes_c2_pages_to_startup_calibration(
+    monkeypatch, profile_only, live_reqs, expected_calibrations, expected_done
+):
+    from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
+
     runner = _make_runner()
-    dummy = SimpleNamespace(num_reqs=2, num_tokens=2, num_tokens_after_padding=2, valid_dummy_state_slots=None)
-    tables = (torch.zeros((2, 1), dtype=torch.int32),)
-    slots = torch.full((1, 2), -1)
-    prepare_ring = Mock()
-    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.prepare_v41_dummy_ring_state", prepare_ring)
-    monkeypatch.setattr(GPUModelRunner, "prepare_dummy_attn", lambda *args, **kwargs: (tables, slots))
+    runner.speculative_config = SimpleNamespace(enable_adaptive_verification=True)
+    runner.cudagraph_manager = SimpleNamespace(needs_capture=lambda: True)
+    runner.req_states = SimpleNamespace(num_reqs=live_reqs)
+    runner.model_state.supports_mm_inputs = False
+    runner.batch_sharder = SimpleNamespace(adaptive_verification_enabled=True)
+    runner.rejection_sampler = SimpleNamespace(enable_adaptive_verification=True)
+    runner.adaptive_verification = SimpleNamespace(cost_tables=None)
+    runner.kv_cache_config.num_blocks = 64
+    circ_spec = CircularBufferSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float32)
+    runner.kv_cache_config.kv_cache_groups.append(
+        SimpleNamespace(kv_cache_spec=circ_spec, layer_names=["compressor.state_cache"])
+    )
+    calibrations = []
 
-    def profile(self):
-        self.prepare_dummy_attn(dummy)
-        assert dummy.valid_dummy_state_slots is None
+    def profile_c2(self, max_ring_reqs):
+        assert max_ring_reqs == 63
+        batch = SimpleNamespace(num_tokens=1, num_tokens_after_padding=1)
+        self.prepare_dummy_attn(batch)
+        calibrations.append(batch.c2_calibration)
+        assert batch.valid_dummy_state_slots is False
+        return True
 
-    monkeypatch.setattr(GPUModelRunner, "profile_adaptive_verification", profile)
+    def parent_capture(self, *, profile_only=False):
+        if not profile_only and live_reqs > 0:
+            assert self.adaptive_verification is None
+            assert self.batch_sharder.adaptive_verification_enabled is False
+            assert self.rejection_sampler.enable_adaptive_verification is False
+        if self.cudagraph_manager.needs_capture() and not profile_only and self.adaptive_verification is not None:
+            self.profile_adaptive_verification()
+        return 42
+
+    monkeypatch.setattr(GPUModelRunner, "capture_model", parent_capture)
+    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.profile_c2_adaptive_verification", profile_c2)
+    monkeypatch.setattr(GPUModelRunner, "prepare_dummy_attn", Mock(return_value=((), None)))
+    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.torch_cuda_wrapper", nullcontext)
+    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.communicator_switch", nullcontext)
+
+    assert runner.capture_model(profile_only=profile_only) == 42
+    assert calibrations == expected_calibrations
+    assert getattr(runner, "_c2_startup_calibration_done", False) is expected_done
+    # A subsequent recapture must not re-run startup calibration or borrow ring pages,
+    # while a prior profile_only call must not suppress the real startup capture.
+    if not profile_only and live_reqs == 0:
+        assert runner.capture_model() == 42
+        assert calibrations == [True]
+        assert runner.adaptive_verification is not None
+        assert runner.rejection_sampler.enable_adaptive_verification is True
+    elif profile_only:
+        assert runner.capture_model() == 42
+        assert calibrations == [True]
+        assert getattr(runner, "_c2_startup_calibration_done", False) is True
+    batch = SimpleNamespace(num_tokens=1, num_tokens_after_padding=1)
+    runner.prepare_dummy_attn(batch)
+    assert batch.c2_calibration is False
+
+
+@pytest.mark.parametrize(
+    "max_num_reqs,num_tokens,padded_reqs,full_graph,expected_tokens",
+    [
+        (64, [63, 64], None, True, [63]),
+        (64, [64], None, True, []),
+        (64, [63], 64, True, []),
+        (63, [65], None, True, [65]),
+        (64, [63], None, False, [63]),
+    ],
+    ids=["pool-boundary", "no-suitable-batch", "graph-request-padding", "tokens-exceed-requests", "eager-only"],
+)
+def test_c2_startup_profiles_samples_that_fit_ring_pages(
+    monkeypatch, max_num_reqs, num_tokens, padded_reqs, full_graph, expected_tokens
+):
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
+
+    runner = _make_runner()
+    runner._startup_capture = True
+    runner.req_states = SimpleNamespace(num_reqs=0)
+    runner.max_num_reqs = max_num_reqs
+    runner.max_num_tokens = 192
+    runner.max_model_len = 2048
+    runner.decode_query_len = 2
+    runner.speculator = SimpleNamespace(num_query_per_req=2)
+    runner.speculative_config = SimpleNamespace(max_num_new_slots_for_drafting=1)
+    runner.parallel_config = SimpleNamespace(data_parallel_size=1, data_parallel_rank=0, tensor_parallel_size=1)
+    runner.ubatch_runner = None
+    runner.batch_sharder = SimpleNamespace(adaptive_verification_enabled=True)
+    runner.rejection_sampler = SimpleNamespace(enable_adaptive_verification=True)
+    circ_spec = CircularBufferSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float32)
+    runner.kv_cache_config = SimpleNamespace(
+        num_blocks=96,
+        num_blocks_per_group=lambda _: (96, 64),
+        kv_cache_groups=[SimpleNamespace(kv_cache_spec=circ_spec) for _ in range(2)],
+    )
+    graph_mode = CUDAGraphMode.FULL if full_graph else CUDAGraphMode.NONE
+
+    def dispatch(num_reqs, num_tokens, uniform_token_count, **kwargs):
+        return BatchExecutionDescriptor(
+            cg_mode=graph_mode, num_tokens=max(num_tokens, padded_reqs or 0), num_reqs=padded_reqs or num_reqs
+        )
+
+    runner.cudagraph_manager = SimpleNamespace(captured_token_counts=lambda: num_tokens, dispatch=dispatch)
+    calls = []
+    timings = []
+
+    def dummy_run(num_tokens, *, context_len, skip_eplb):
+        assert runner._c2_calibration
+        calls.append(num_tokens)
+        timings.append(SimpleNamespace(full_cudagraph=full_graph))
+
+    adaptive = SimpleNamespace(
+        batches_to_profile=lambda sizes: (dict(num_tokens=n, context_len=128) for n in sizes),
+        set_initial_cost_curves=Mock(),
+    )
+    runner.adaptive_verification = adaptive
+    runner.step_timing = SimpleNamespace(collect=lambda: nullcontext(timings))
+    monkeypatch.setattr(runner, "_dummy_run", dummy_run)
+    monkeypatch.setattr(runner, "_dp_metadata_coordination", nullcontext)
+
     runner.profile_adaptive_verification()
-    prepare_ring.assert_called_once_with(runner, 2)
-    runner.prepare_dummy_attn(dummy)
-    assert dummy.valid_dummy_state_slots is False
-    prepare_ring.assert_called_once()
+
+    assert calls == expected_tokens
+    assert not runner._c2_calibration
+    if expected_tokens and full_graph:
+        adaptive.set_initial_cost_curves.assert_called_once_with(timings)
+        assert runner.adaptive_verification is adaptive
+        assert runner.batch_sharder.adaptive_verification_enabled
+        assert runner.rejection_sampler.enable_adaptive_verification is True
+    else:
+        adaptive.set_initial_cost_curves.assert_not_called()
+        assert runner.adaptive_verification is None
+        assert not runner.batch_sharder.adaptive_verification_enabled
+        assert runner.rejection_sampler.enable_adaptive_verification is False
 
 
-@pytest.mark.parametrize("profiling", [False, True])
-def test_default_model_state_preserves_profile_history_and_clears_runtime_dummy_ring(monkeypatch, profiling):
+@pytest.mark.parametrize(
+    "use_fia,desc_tokens,expected_qsl",
+    [
+        (False, 8, [0, 2, 4, 6, 8, 8, 8, 8, 8]),
+        (False, 12, [0, 2, 4, 6, 8, 8, 8, 8, 8]),
+        (True, 12, [0, 2, 4, 6, 8, 9, 10, 11, 12]),
+    ],
+    ids=["non-fia-exact", "non-fia-padded", "fia-padded"],
+)
+def test_c2_fallback_prepares_fixed_draft_batch_on_varlen_full_graph(monkeypatch, use_fia, desc_tokens, expected_qsl):
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
+
+    runner, scheduler_output, batch_req_state, _ = _prepare_inputs_runner(draft=True, full_cg=True)
+    runner._startup_capture = True
+    runner.use_fia = use_fia
+    runner.max_num_reqs = 8
+    runner.max_num_tokens = 16
+    runner.max_model_len = 2048
+    runner.decode_query_len = 2
+    runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
+    runner.speculator = SimpleNamespace(num_query_per_req=2)
+    runner.speculative_config = SimpleNamespace(
+        max_num_new_slots_for_drafting=1, method="dspark", draft_model_config=None
+    )
+    runner.parallel_config = SimpleNamespace(data_parallel_size=1, data_parallel_rank=0, tensor_parallel_size=1)
+    runner.ubatch_runner = None
+    runner.batch_sharder = SimpleNamespace(adaptive_verification_enabled=True)
+    runner.rejection_sampler = SimpleNamespace(enable_adaptive_verification=True)
+    runner.input_buffers = AscendInputBuffers(8, 16, runner.device)
+    runner.req_states = SimpleNamespace(
+        num_reqs=0,
+        req_id_to_index={f"r{i}": i for i in range(4)},
+        num_computed_tokens_cpu=torch.tensor([10, 10, 10, 10, 0, 0, 0, 0], dtype=torch.int32),
+        num_computed_tokens_np=np.array([10, 10, 10, 10, 0, 0, 0, 0], dtype=np.int32),
+        num_computed_tokens=SimpleNamespace(gpu=torch.full((8,), 10, dtype=torch.int32)),
+        next_prefill_tokens=MagicMock(),
+        all_token_ids=SimpleNamespace(gpu=MagicMock()),
+        prefill_len=SimpleNamespace(gpu=MagicMock()),
+        last_sampled_tokens=MagicMock(),
+        draft_tokens=MagicMock(),
+        max_seq_len=np.full(8, 32, dtype=np.int32),
+        prompt_len=SimpleNamespace(gpu=torch.full((8,), 4, dtype=torch.int32)),
+    )
+    circ_spec = CircularBufferSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float32)
+    runner.kv_cache_config = SimpleNamespace(
+        num_blocks=2,
+        kv_cache_groups=[SimpleNamespace(kv_cache_spec=circ_spec)],
+    )
+    # Trigger real startup calibration fallback while keeping varlen_decode graphs captured.
+    runner.cudagraph_manager = SimpleNamespace(
+        varlen_decode=True,
+        captured_token_counts=lambda: [4],
+        dispatch=lambda num_reqs, num_tokens, uniform_token_count, **kwargs: BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.FULL, num_tokens=num_tokens, num_reqs=num_reqs
+        ),
+    )
+    runner.adaptive_verification = SimpleNamespace(
+        batches_to_profile=lambda sizes: (dict(num_tokens=n, context_len=128) for n in sizes),
+        set_initial_cost_curves=Mock(),
+    )
+    runner.step_timing = SimpleNamespace(collect=lambda: nullcontext([]))
+    monkeypatch.setattr(runner, "_dp_metadata_coordination", nullcontext)
+
+    runner.profile_adaptive_verification()
+    assert runner.adaptive_verification is None
+    assert not runner.batch_sharder.adaptive_verification_enabled
+    assert runner.rejection_sampler.enable_adaptive_verification is False
+
+    # Now execute a real fixed-draft decode batch (4 requests x 2 tokens) on an 8-row varlen FULL descriptor.
+    req_ids = [f"r{i}" for i in range(4)]
+    runner.req_states.num_reqs = len(req_ids)
+    scheduler_output.num_scheduled_tokens = dict.fromkeys(req_ids, 2)
+    scheduler_output.scheduled_spec_decode_tokens = {req_id: [9] for req_id in req_ids}
+    batch_req_state = SimpleNamespace(
+        num_tokens=8,
+        req_ids=req_ids,
+        num_scheduled_tokens=np.array([2, 2, 2, 2], dtype=np.int32),
+        num_draft_tokens_np=np.array([1, 1, 1, 1], dtype=np.int32),
+        idx_mapping_np=np.array([0, 1, 2, 3], dtype=np.int32),
+        has_prefill=False,
+        decode_graph_eligible=True,
+        prefill_runs_as_decode_np=None,
+        max_seq_len_np=None,
+        prefill_len_np=np.array([4, 4, 4, 4], dtype=np.int32),
+        num_computed_prefill_tokens_np=np.array([4, 4, 4, 4], dtype=np.int32),
+        is_prefilling_np=np.array([False, False, False, False]),
+    )
+    batch_desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL,
+        num_tokens=desc_tokens,
+        num_reqs=8,
+        uniform_token_count=None,
+    )
+    with (
+        patch("vllm_ascend.worker.v2.model_runner.async_copy_to_gpu", side_effect=_fake_async_copy),
+        patch("vllm_ascend.worker.v2.model_runner.build_attn_state", return_value="attn"),
+        patch("vllm_ascend.worker.v2.model_runner.prepare_prefill_inputs"),
+        patch("vllm_ascend.worker.v2.model_runner.prepare_pos_seq_lens"),
+        patch("vllm_ascend.worker.v2.model_runner.combine_sampled_and_draft_tokens", return_value=torch.arange(8)),
+        patch(
+            "vllm_ascend.worker.v2.model_runner.expand_idx_mapping",
+            return_value=(torch.arange(8, dtype=torch.int32), torch.zeros(8, dtype=torch.int32)),
+        ),
+        patch("vllm_ascend.worker.v2.model_runner.update_cos_sin"),
+    ):
+        input_batch = runner.prepare_inputs(scheduler_output, batch_req_state, batch_desc, 0)
+
+    assert input_batch.num_reqs == 4
+    assert input_batch.num_reqs_after_padding == 8
+    assert input_batch.num_tokens_after_padding == desc_tokens
+    assert input_batch.num_draft_tokens == 4
+    assert input_batch.num_admitted_draft_tokens is None
+    np.testing.assert_array_equal(input_batch.cu_num_logits_np, [0, 2, 4, 6, 8])
+    np.testing.assert_array_equal(input_batch.query_start_loc_np, expected_qsl)
+
+
+@pytest.mark.parametrize("tp_size,dp_size", [(1, 2), (2, 1), (2, 2)])
+@pytest.mark.parametrize(
+    "last_rank_status,expected_calls,expected_outcome",
+    [
+        ("ready", [32], True),
+        ("eager-only", [32], False),
+        ("live-requests", [], False),
+        ("no-capture", [], False),
+        ("no-adaptive-manager", [], False),
+    ],
+)
+def test_c2_calibration_aligns_plan_and_fallback_across_replicas(
+    monkeypatch, tp_size, dp_size, last_rank_status, expected_calls, expected_outcome
+):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
+    from vllm_ascend.worker.v2.spec_decode import c2_calibration
+
+    world_size = tp_size * dp_size
+    group_states: dict[tuple[str, int], tuple[threading.Barrier, threading.Lock, dict[int, Any], dict[int, str]]] = {}
+
+    def _get_group_state(group_key: tuple[str, int], size: int):
+        if group_key not in group_states:
+            group_states[group_key] = (threading.Barrier(size, timeout=5), threading.Lock(), {}, {})
+        return group_states[group_key]
+
+    for dp_rank in range(dp_size):
+        _get_group_state(("tp", dp_rank), tp_size)
+    for tp_rank in range(tp_size):
+        _get_group_state(("dp", tp_rank), dp_size)
+    _get_group_state(("world", 0), world_size)
+
+    rank_local = threading.local()
+    group_collective_counts = {"tp": 0, "dp": 0}
+    count_lock = threading.Lock()
+
+    def _sync(group_key: tuple[str, int], member_rank: int, tag: str, value: Any) -> dict[int, Any]:
+        barrier, lock, slot_values, collective_tags = group_states[group_key]
+        with lock:
+            collective_tags[member_rank] = tag
+            slot_values[member_rank] = value
+        barrier.wait()
+        with lock:
+            assert len(set(collective_tags.values())) == 1, f"Collective mismatch on {group_key}: {collective_tags}"
+            snapshot = dict(slot_values)
+        barrier.wait()
+        return snapshot
+
+    def fake_all_reduce(tensor, op=None, group=None):
+        kind, _ = group
+        member_rank = rank_local.tp_rank if kind == "tp" else rank_local.dp_rank
+        with count_lock:
+            group_collective_counts[kind] += 1
+        snapshot = _sync(group, member_rank, "all_reduce", int(tensor.item()))
+        tensor.fill_(min(snapshot.values()))
+
+    def fake_all_gather_object(output_list, obj, group=None):
+        kind, _ = group
+        member_rank = rank_local.tp_rank if kind == "tp" else rank_local.dp_rank
+        group_size = tp_size if kind == "tp" else dp_size
+        with count_lock:
+            group_collective_counts[kind] += 1
+        snapshot = _sync(group, member_rank, "all_gather_object", obj)
+        for idx in range(group_size):
+            output_list[idx] = snapshot[idx]
+
+    def fake_dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform, dp_size, dp_rank, **kwargs):
+        if dp_size > 1:
+            snapshot = _sync(("dp", rank_local.tp_rank), dp_rank, f"dispatch:{num_tokens}", num_reqs)
+            assert len(snapshot) == dp_size
+        return BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=num_tokens, num_reqs=num_reqs), None
+
+    monkeypatch.setattr(c2_calibration, "get_tp_group", lambda: SimpleNamespace(cpu_group=("tp", rank_local.dp_rank)))
+    monkeypatch.setattr(c2_calibration, "get_dp_group", lambda: SimpleNamespace(cpu_group=("dp", rank_local.tp_rank)))
+    monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", fake_all_gather_object)
+    monkeypatch.setattr(c2_calibration.vllm_model_runner, "dispatch_cg_and_sync_dp", fake_dispatch_cg_and_sync_dp)
+
+    def parent_capture(self, *, profile_only=False):
+        if self.cudagraph_manager.needs_capture() and self.adaptive_verification is not None and not profile_only:
+            self.profile_adaptive_verification()
+        return 42
+
+    monkeypatch.setattr(GPUModelRunner, "capture_model", parent_capture)
+    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.torch_cuda_wrapper", nullcontext)
+    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.communicator_switch", nullcontext)
+
+    def _build_rank(tp_rank: int, dp_rank: int, capture_sizes: list[int], status: str):
+        runner = _make_runner()
+        runner.model_state.supports_mm_inputs = False
+        runner.req_states = SimpleNamespace(num_reqs=int(status == "live-requests"))
+        runner.max_num_reqs = 64
+        runner.max_num_tokens = 256
+        runner.max_model_len = 2048
+        runner.decode_query_len = 2
+        runner.speculator = SimpleNamespace(num_query_per_req=2)
+        runner.speculative_config = SimpleNamespace(max_num_new_slots_for_drafting=1, enable_adaptive_verification=True)
+        runner.parallel_config = SimpleNamespace(
+            data_parallel_size=dp_size, data_parallel_rank=dp_rank, tensor_parallel_size=tp_size
+        )
+        runner.ubatch_runner = None
+        runner.batch_sharder = SimpleNamespace(adaptive_verification_enabled=True)
+        runner.rejection_sampler = SimpleNamespace(enable_adaptive_verification=True)
+        circ_spec = CircularBufferSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float32)
+        runner.kv_cache_config = SimpleNamespace(
+            num_blocks=64,
+            kv_cache_groups=[SimpleNamespace(kv_cache_spec=circ_spec)],
+        )
+        runner.cudagraph_manager = SimpleNamespace(
+            captured_token_counts=lambda: capture_sizes, needs_capture=lambda: status != "no-capture"
+        )
+        calls: list[int] = []
+        timings: list[SimpleNamespace] = []
+        world_rank = dp_rank * tp_size + tp_rank
+
+        def dummy_run(num_tokens, *, context_len, skip_eplb):
+            assert runner._c2_calibration
+            _sync(("world", 0), world_rank, f"dummy_run:{num_tokens}", num_tokens)
+            calls.append(num_tokens)
+            timings.append(SimpleNamespace(full_cudagraph=status != "eager-only"))
+
+        repeats = 1 if (tp_rank == tp_size - 1 and dp_rank == dp_size - 1) else 2
+        adaptive = SimpleNamespace(
+            batches_to_profile=lambda sizes, r=repeats: [
+                dict(num_tokens=n, context_len=128) for n in [*sizes, 96] for _ in range(r)
+            ],
+            set_initial_cost_curves=Mock(),
+        )
+        runner.adaptive_verification = None if status == "no-adaptive-manager" else adaptive
+        runner.step_timing = SimpleNamespace(collect=lambda: nullcontext(timings))
+        monkeypatch.setattr(runner, "_dummy_run", dummy_run)
+        monkeypatch.setattr(runner, "_dp_metadata_coordination", nullcontext)
+        return tp_rank, dp_rank, runner, adaptive, calls, timings
+
+    rank_setup = [
+        _build_rank(
+            tp_rank,
+            dp_rank,
+            [16, 32, 64] if (tp_rank == tp_size - 1 and dp_rank == dp_size - 1) else [32, 64],
+            last_rank_status if (tp_rank == tp_size - 1 and dp_rank == dp_size - 1) else "ready",
+        )
+        for dp_rank in range(dp_size)
+        for tp_rank in range(tp_size)
+    ]
+
+    def _run_rank(entry):
+        tp_rank, dp_rank, runner, *_ = entry
+        rank_local.tp_rank = tp_rank
+        rank_local.dp_rank = dp_rank
+        assert runner.capture_model() == 42
+
+    with ThreadPoolExecutor(max_workers=world_size) as pool:
+        futures = [pool.submit(_run_rank, entry) for entry in rank_setup]
+        for fut in futures:
+            fut.result()
+
+    assert (group_collective_counts["tp"] > 0) is (tp_size > 1)
+    assert (group_collective_counts["dp"] > 0) is (dp_size > 1)
+    for _, _, runner, adaptive, calls, timings in rank_setup:
+        assert calls == expected_calls
+        assert not getattr(runner, "_c2_calibration", False)
+        assert getattr(runner, "_c2_startup_calibration_done", False) is True
+        if expected_outcome is True:
+            adaptive.set_initial_cost_curves.assert_called_once_with(timings)
+            assert runner.adaptive_verification is adaptive
+            assert runner.batch_sharder.adaptive_verification_enabled
+            assert runner.rejection_sampler.enable_adaptive_verification is True
+        else:
+            adaptive.set_initial_cost_curves.assert_not_called()
+            assert runner.adaptive_verification is None
+            assert not runner.batch_sharder.adaptive_verification_enabled
+            assert runner.rejection_sampler.enable_adaptive_verification is False
+
+
+@pytest.mark.parametrize("kv_cache_config", [None, SimpleNamespace(kv_cache_groups=[])])
+def test_c2_startup_fallback_skips_collectives_for_non_c2_models(monkeypatch, kv_cache_config):
+    from vllm_ascend.worker.v2.spec_decode import c2_calibration
+
+    runner = _make_runner()
+    runner.parallel_config = SimpleNamespace(data_parallel_size=2, data_parallel_rank=0, tensor_parallel_size=2)
+    runner.kv_cache_config = kv_cache_config
+    all_reduce = Mock(side_effect=AssertionError("Non-C2 models must not run startup C2 collectives"))
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+
+    assert c2_calibration.get_c2_calibration_capacity(kv_cache_config) is None
+    assert c2_calibration.should_fallback_at_c2_startup(runner) is False
+    all_reduce.assert_not_called()
+
+
+@pytest.mark.parametrize("calibrating,expected_first_col", [(False, [0, 0, 0, 0]), (True, [1, 2, 0, 0])])
+def test_default_model_state_circular_table_for_calibration_vs_runtime_dummy(
+    monkeypatch, calibrating, expected_first_col
+):
     from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
     from vllm_ascend.worker.v2.model_states import default
 
@@ -1397,15 +1834,18 @@ def test_default_model_state_preserves_profile_history_and_clears_runtime_dummy_
         dcp_local_seq_lens=None,
         positions=torch.tensor([128, 129, 128, 129], dtype=torch.int64),
         attn_state=None,
-        valid_dummy_state_slots=None if profiling else False,
+        valid_dummy_state_slots=False,
+        c2_calibration=calibrating,
         num_computed_tokens_np=np.array([128, 128, 0, 0], dtype=np.int32),
     )
     build = Mock(return_value={})
     monkeypatch.setattr(default, "build_attn_metadata", build)
     monkeypatch.setattr(default, "get_ascend_config", lambda: SimpleNamespace(xlite_graph_config=None))
     state.prepare_attn(batch, CUDAGraphMode.NONE, (circ_table,), torch.full((1, 4), -1), [], kv_cache_config)
-    expected = [[0, 1], [2, 3], [4, 5], [6, 7]] if profiling else [[0, 0]] * 4
-    assert circ_table.tolist() == expected
+    assert circ_table[:, 0].tolist() == expected_first_col
+    assert torch.count_nonzero(circ_table[:, 1:]) == 0
+    if calibrating:
+        np.testing.assert_array_equal(build.call_args.kwargs["seq_lens_np"], [130, 130, 0, 0])
 
 
 def test_default_model_state_skips_redundant_ring_clear_without_staged_context(monkeypatch):
@@ -1446,6 +1886,7 @@ def test_default_model_state_skips_redundant_ring_clear_without_staged_context(m
         positions=torch.tensor([0, 1, 0, 1], dtype=torch.int64),
         attn_state=None,
         valid_dummy_state_slots=False,
+        c2_calibration=False,
         num_computed_tokens_np=np.zeros(4, dtype=np.int32),
     )
     ring_storage = circ_table.untyped_storage().data_ptr()
