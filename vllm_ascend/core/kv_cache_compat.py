@@ -498,6 +498,14 @@ def get_group_layout(group) -> kvi.KVCacheSpec:
     )
 
 
+def get_kv_cache_group_block_counts(kv_cache_config: kvi.KVCacheConfig) -> tuple[int, ...]:
+    """Return each group's pool size, including the reserved null block."""
+    num_blocks_per_group = getattr(kv_cache_config, "num_blocks_per_group", None)
+    if num_blocks_per_group is not None:
+        return num_blocks_per_group(kv_cache_config.num_blocks)
+    return (kv_cache_config.num_blocks,) * len(kv_cache_config.kv_cache_groups)
+
+
 def legacy_group_view(group) -> KVCacheGroupSpec:
     """Keep the native group intact while an Ascend layout planner reads it."""
     if vllm_version_is("0.34.0") or not isinstance(group, kvi.KVCacheGroup):

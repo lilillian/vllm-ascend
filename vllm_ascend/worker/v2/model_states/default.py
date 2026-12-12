@@ -41,8 +41,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask
-from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, get_group_layout
-from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h import get_prebound_copy_sfa_slots
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.copy_sfa_topk_slots import CopySfaRequestStates
@@ -55,6 +54,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 from vllm_ascend.utils import embedding_tp_enable, should_skip_allreduce_across_dp_group, vllm_version_is
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
+from vllm_ascend.worker.v2.spec_decode.c2_calibration import prepare_dummy_c2_ring_tables
 
 
 class ReplayAttnMetadata(ModelSpecificAttnMetadata):
@@ -670,13 +670,7 @@ class AscendModelState(DefaultModelState):
         max_query_len = input_batch.max_query_len
         if max_query_len is None:
             max_query_len = input_batch.num_scheduled_tokens.max().item()
-        # Synthetic dummy history can repopulate upstream's null block tables.
-        if getattr(input_batch, "valid_dummy_state_slots", None) is False and kv_cache_config is not None:
-            computed = getattr(input_batch, "num_computed_tokens_np", None)
-            if computed is None or np.any(computed[: input_batch.num_reqs] > 0):
-                for group, table in zip(kv_cache_config.kv_cache_groups, block_tables):
-                    if is_circular_kv_cache_spec(get_group_layout(group)):
-                        table.zero_()
+        prepare_dummy_c2_ring_tables(input_batch, block_tables, kv_cache_config)
         pcp_context = (
             self.pcp_manager.build_attention_context(input_batch, block_tables, slot_mappings)
             if self.pcp_manager is not None and self.pcp_manager.is_target_attn_groups(attn_groups)
