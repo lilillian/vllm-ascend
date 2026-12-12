@@ -1265,25 +1265,6 @@ def test_prepare_dummy_attn_without_pcp_uses_upstream(valid_state_slots):
     parent.assert_called_once_with(dummy, valid_state_slots=valid_state_slots)
 
 
-@pytest.mark.parametrize("padded_tokens", [6, 8])
-def test_prepare_dummy_attn_pads_legacy_non_pcp_slots(monkeypatch, padded_tokens):
-    runner = _make_runner()
-    buffer = torch.full((1, 8), 77, dtype=torch.int64)
-    runner.block_tables = SimpleNamespace(get_dummy_slot_mappings=lambda n: buffer.fill_(-1)[:, :n])
-
-    def legacy_prepare_dummy_attn(self, batch, valid_state_slots=False):
-        return (), self.block_tables.get_dummy_slot_mappings(batch.num_tokens)
-
-    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.vllm_version_is", lambda version: version == "0.34.0")
-    monkeypatch.setattr(GPUModelRunner, "prepare_dummy_attn", legacy_prepare_dummy_attn)
-    dummy = SimpleNamespace(num_tokens=6, num_tokens_after_padding=padded_tokens)
-    _, slots = runner.prepare_dummy_attn(dummy)
-
-    assert slots.data_ptr() == buffer.data_ptr()
-    assert slots.shape == (1, padded_tokens)
-    assert torch.all(slots == -1)
-
-
 def test_prepare_dummy_attn_preserves_pcp_padded_slot_mappings():
     runner = _make_runner()
     runner.input_buffers = AscendInputBuffers(4, 8, torch.device("cpu"))
@@ -1300,6 +1281,7 @@ def test_prepare_dummy_attn_preserves_pcp_padded_slot_mappings():
     block_tables, slots = runner.prepare_dummy_attn(staged)
     assert block_tables[0].data_ptr() == manager._local_block_tables[0].data_ptr()
     assert slots.data_ptr() == manager._gathered_kv_slot_mappings.data_ptr()
+    assert staged.num_tokens == 6
     assert slots.shape == (1, 16)
     assert torch.all(slots == -1)
 
@@ -1338,25 +1320,25 @@ def test_default_model_state_preserves_varlen_capture_query_bound(monkeypatch, p
     assert build.call_args.kwargs["max_query_len"] == expected
 
 
-def test_adaptive_verification_preserves_legacy_dummy_ring_setup(monkeypatch):
+def test_adaptive_verification_uses_upstream_dummy_attn(monkeypatch):
     runner = _make_runner()
-    dummy = SimpleNamespace(num_reqs=2, num_tokens=2, num_tokens_after_padding=2, valid_dummy_state_slots=None)
+    dummy = SimpleNamespace(num_reqs=2, num_tokens=2, num_tokens_after_padding=2)
     tables = (torch.zeros((2, 1), dtype=torch.int32),)
     slots = torch.full((1, 2), -1)
-    prepare_ring = Mock()
-    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.prepare_v41_dummy_ring_state", prepare_ring)
-    monkeypatch.setattr(GPUModelRunner, "prepare_dummy_attn", lambda *args, **kwargs: (tables, slots))
+    prepare_dummy_attn = Mock(return_value=(tables, slots))
+    monkeypatch.setattr(GPUModelRunner, "prepare_dummy_attn", prepare_dummy_attn)
 
     def profile(self):
-        self.prepare_dummy_attn(dummy)
+        block_tables, mappings = self.prepare_dummy_attn(dummy)
+        assert block_tables is tables
+        assert mappings is slots
         assert dummy.valid_dummy_state_slots is None
 
     monkeypatch.setattr(GPUModelRunner, "profile_adaptive_verification", profile)
     runner.profile_adaptive_verification()
-    prepare_ring.assert_called_once_with(runner, 2)
+    prepare_dummy_attn.assert_called_once_with(dummy, valid_state_slots=False)
     runner.prepare_dummy_attn(dummy)
     assert dummy.valid_dummy_state_slots is False
-    prepare_ring.assert_called_once()
 
 
 @pytest.mark.parametrize("profiling", [False, True])

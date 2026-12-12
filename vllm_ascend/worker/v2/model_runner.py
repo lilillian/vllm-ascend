@@ -161,7 +161,6 @@ from vllm_ascend.worker.v2.utils import (
     C8KVBlockZeroer,
     C8VScaleCacheEntry,
     communicator_switch,
-    prepare_v41_dummy_ring_state,
     prepare_v41_source_rope,
     torch_cuda_wrapper,
 )
@@ -1458,20 +1457,14 @@ class NPUModelRunner(GPUModelRunner):
     def prepare_dummy_attn(
         self, input_batch: AscendInputBatch, valid_state_slots: bool = False
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
-        block_tables, slot_mappings = super().prepare_dummy_attn(
-            input_batch,
-            valid_state_slots=valid_state_slots,
+        # Keep the synthetic history staged by upstream for adaptive profiling.
+        input_batch.valid_dummy_state_slots = (
+            None if getattr(self, "_profiling_adaptive_verification", False) else valid_state_slots
         )
         if vllm_version_is("0.34.0") and input_batch.num_tokens_after_padding > input_batch.num_tokens:
-            # The release parent requests only the logical token count.
-            provider = self.pcp_manager or self.block_tables
-            slot_mappings = provider.get_dummy_slot_mappings(input_batch.num_tokens_after_padding)
-        if getattr(self, "_profiling_adaptive_verification", False):
-            # Keep the existing calibration path until C2 calibration is updated.
-            prepare_v41_dummy_ring_state(self, input_batch.num_reqs)
-        else:
-            input_batch.valid_dummy_state_slots = valid_state_slots
-        return block_tables, slot_mappings
+            # The release parent reads num_tokens for the dummy slot-mapping width.
+            input_batch = replace(input_batch, num_tokens=input_batch.num_tokens_after_padding)
+        return super().prepare_dummy_attn(input_batch, valid_state_slots=valid_state_slots)
 
     def _lmhead_tp_max_num_logits(self) -> int:
         """Logits row capacity every rank agrees on (config-derived:
