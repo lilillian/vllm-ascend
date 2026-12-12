@@ -1492,17 +1492,12 @@ class NPUModelRunner(GPUModelRunner):
     def prepare_dummy_attn(
         self, input_batch: AscendInputBatch, valid_state_slots: bool = False
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
-        block_tables, slot_mappings = super().prepare_dummy_attn(
-            input_batch,
-            valid_state_slots=valid_state_slots,
-        )
-        if vllm_version_is("0.34.0") and input_batch.num_tokens_after_padding > input_batch.num_tokens:
-            # The release parent requests only the logical token count.
-            provider = self.pcp_manager or self.block_tables
-            slot_mappings = provider.get_dummy_slot_mappings(input_batch.num_tokens_after_padding)
         input_batch.valid_dummy_state_slots = valid_state_slots
         input_batch.c2_calibration = getattr(self, "_c2_calibration", False)
-        return block_tables, slot_mappings
+        if vllm_version_is("0.34.0") and input_batch.num_tokens_after_padding > input_batch.num_tokens:
+            # The release parent reads num_tokens for the dummy slot-mapping width.
+            input_batch = replace(input_batch, num_tokens=input_batch.num_tokens_after_padding)
+        return super().prepare_dummy_attn(input_batch, valid_state_slots=valid_state_slots)
 
     def _lmhead_tp_max_num_logits(self) -> int:
         """Logits row capacity every rank agrees on (config-derived:
