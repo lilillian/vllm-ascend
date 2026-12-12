@@ -245,8 +245,8 @@ def test_dspark_idle_dp_propagates_to_eager_draft_metadata_and_skips_flashmla(mo
     monkeypatch.setattr(DSparkSpeculator, "propose", fake_parent_propose)
 
     batch = SimpleNamespace(num_reqs=1, is_prefilling_np=np.zeros(1, dtype=np.bool_))
-    # Target step on this idle DP rank carries is_runtime_idle_dp=True; busy peer still needs eager drafts.
-    target_attn_metadata = {"target_layer": SimpleNamespace(is_runtime_idle_dp=True)}
+    # The runner scopes the idle flag on the model state during propose().
+    spec.model_state = SimpleNamespace(is_runtime_idle_dp_run=True)
     busy_peer_sync = DPSyncState(
         num_tokens_across_dp=torch.tensor([0, 8]),
         uniform_token_count=None,
@@ -257,7 +257,7 @@ def test_dspark_idle_dp_propagates_to_eager_draft_metadata_and_skips_flashmla(mo
 
     spec.propose(
         batch,
-        target_attn_metadata,
+        {},
         {},
         torch.empty(0),
         None,
@@ -268,7 +268,6 @@ def test_dspark_idle_dp_propagates_to_eager_draft_metadata_and_skips_flashmla(mo
 
     assert len(captured_kwargs) == 1
     assert captured_kwargs[0].get("is_runtime_idle_dp") is True
-    assert not getattr(spec, "_is_runtime_idle_dp", False)
 
     # Verify FlashMLA forward skips decode attention on the idle draft metadata while keeping collectives/prep.
     draft_swa = draft_meta_holder[0]["draft_layer"]

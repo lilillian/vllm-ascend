@@ -56,19 +56,6 @@ from vllm_ascend.worker.v2.spec_decode.pcp_utils import (
 )
 
 
-def _has_runtime_idle_dp(attn_metadata: Mapping[str, Any] | None) -> bool:
-    if not isinstance(attn_metadata, Mapping):
-        return False
-    for meta in attn_metadata.values():
-        if getattr(meta, "is_runtime_idle_dp", False):
-            return True
-        for attr in ("swa", "global_metadata", "local_metadata"):
-            nested = getattr(meta, attr, None)
-            if getattr(nested, "is_runtime_idle_dp", False):
-                return True
-    return False
-
-
 class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     # Cache builder metadata for FIA parameter updates during UpdatableGraph replay.
     draft_graph_replay_metadata: dict[str, Any] | None = None
@@ -323,7 +310,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 seq_lens_cpu=seq_lens_cpu,
                 attn_state=attn_state,
                 parallel_config=self.attn_vllm_config.parallel_config,
-                is_runtime_idle_dp=getattr(self, "_is_runtime_idle_dp", False),
+                is_runtime_idle_dp=getattr(getattr(self, "model_state", None), "is_runtime_idle_dp_run", False),
             ),
         ):
             attn_metadata = super()._build_attn_metadata(
@@ -388,27 +375,22 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             elif num_speculative_tokens == 0:
                 num_speculative_tokens = None
         self.draft_graph_replay_metadata = None
-        prev_idle_dp = getattr(self, "_is_runtime_idle_dp", False)
-        self._is_runtime_idle_dp = _has_runtime_idle_dp(attn_metadata)
-        try:
-            return super().propose(
-                input_batch,
-                attn_metadata,
-                slot_mappings,
-                last_hidden_states,
-                aux_hidden_states,
-                num_sampled,
-                num_rejected,
-                last_sampled,
-                next_prefill_tokens,
-                temperature,
-                seeds,
-                sync_state,
-                dummy_run,
-                skip_attn_for_dummy_run,
-                mm_inputs,
-                is_profile=is_profile,
-                num_speculative_tokens=num_speculative_tokens,
-            )
-        finally:
-            self._is_runtime_idle_dp = prev_idle_dp
+        return super().propose(
+            input_batch,
+            attn_metadata,
+            slot_mappings,
+            last_hidden_states,
+            aux_hidden_states,
+            num_sampled,
+            num_rejected,
+            last_sampled,
+            next_prefill_tokens,
+            temperature,
+            seeds,
+            sync_state,
+            dummy_run,
+            skip_attn_for_dummy_run,
+            mm_inputs,
+            is_profile=is_profile,
+            num_speculative_tokens=num_speculative_tokens,
+        )
