@@ -101,6 +101,7 @@ class AscendInputBatch(InputBatch):
     # The runner sets this on execution-time dummy batches. Graph capture
     # builds its own dummy tables and leaves this unset.
     valid_dummy_state_slots: bool | None = None
+    c2_calibration: bool = False
 
     @classmethod
     def make_dummy(
