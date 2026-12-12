@@ -142,7 +142,6 @@ from vllm_ascend.worker.v2.attn_utils import (
     _get_layer_kv_cache_specs,
     build_attn_state,
     initialize_kernel_block_table_buffers,
-    skip_ring_state_update,
 )
 
 if not vllm_version_is("0.34.0"):
@@ -156,13 +155,18 @@ from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 from vllm_ascend.worker.v2.spec_decode import init_speculator
+from vllm_ascend.worker.v2.spec_decode.c2_calibration import (
+    can_run_c2_calibration,
+    get_c2_calibration_capacity,
+    profile_c2_adaptive_verification,
+    startup_c2_capture,
+)
 from vllm_ascend.worker.v2.states import AscendRequestState
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
     C8KVBlockZeroer,
     C8VScaleCacheEntry,
     communicator_switch,
-    prepare_v41_dummy_ring_state,
     prepare_v41_source_rope,
     torch_cuda_wrapper,
 )
@@ -187,6 +191,7 @@ class NPUModelRunner(GPUModelRunner):
     kv_connector: KVConnector
     max_num_reqs: int
     max_num_tokens: int
+    adaptive_verification: Any
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         # Ascend-specific configurations
@@ -914,12 +919,52 @@ class NPUModelRunner(GPUModelRunner):
         # EncoderRunner uses vLLM's generic graph_capture(), whose communicator
         # type check expects the CUDA symbol. Temporarily bind that symbol to
         # NPUCommunicator, as is already done for decoder ACL graph capture.
-        with torch_cuda_wrapper(), communicator_switch():
+        with startup_c2_capture(self, profile_only=profile_only), torch_cuda_wrapper(), communicator_switch():
             if "profile_only" not in inspect.signature(GPUModelRunner.capture_model).parameters:
                 if profile_only:
                     raise NotImplementedError("Graph memory profiling is unavailable in this vLLM version.")
                 return super().capture_model()
             return super().capture_model(profile_only=profile_only)
+
+    @torch.inference_mode()
+    def profile_adaptive_verification(self) -> None:
+        max_ring_reqs = get_c2_calibration_capacity(self.kv_cache_config)
+        if max_ring_reqs is None:
+            super().profile_adaptive_verification()
+            return
+        # Keep the initial cost curves on recapture. Runtime dummy runs
+        # cannot borrow ring pages, even if this rank has no active requests.
+        if getattr(self, "_c2_startup_calibration_done", False) or not getattr(self, "_startup_capture", False):
+            return
+        if not can_run_c2_calibration(self):
+            self._disable_adaptive_verification()
+            return
+
+        previous = getattr(self, "_c2_calibration", False)
+        self._c2_calibration = True
+        try:
+            if not profile_c2_adaptive_verification(self, max_ring_reqs):
+                self._disable_adaptive_verification()
+        finally:
+            self._c2_calibration = previous
+
+    def _disable_adaptive_verification(self) -> None:
+        self.adaptive_verification = None
+        if getattr(self, "batch_sharder", None) is not None:
+            self.batch_sharder.adaptive_verification_enabled = False
+        if getattr(self, "rejection_sampler", None) is not None:
+            self.rejection_sampler.enable_adaptive_verification = False
+
+    def _dp_metadata_coordination(self) -> AbstractContextManager[None]:
+        # Reduced LMHead padding needs synchronized token buckets for V2,
+        # DCP=1. Share the MC2 dispatcher's policy so active masks agree;
+        # DCP>1 retains full capacity and the original coordination policy.
+        # TODO: Merge the requires_lmhead_dp_sync interface into
+        # should_skip_allreduce_across_dp_group in a future refactor.
+        skip_sync = should_skip_allreduce_across_dp_group(
+            self.vllm_config, includes_draft_vote=True
+        ) and not requires_lmhead_dp_sync(self.vllm_config)
+        return skip_dp_coordination() if skip_sync else nullcontext()
 
     # runtime_guard_step must stay INNER (below @torch.inference_mode()) so the
     # wave sync keeps running inside the inference-mode context.
@@ -954,18 +999,9 @@ class NPUModelRunner(GPUModelRunner):
             self._start_dump_data(scheduled_tokens=scheduler_output.num_scheduled_tokens)
 
         self.model_state.kvpp_is_dummy_run = dummy_run or is_profile
-        # Reduced LMHead padding needs synchronized token buckets for V2,
-        # DCP=1. Share the MC2 dispatcher's policy so active masks agree;
-        # DCP>1 retains full capacity and the original coordination policy.
-        # TODO: Merge the requires_lmhead_dp_sync interface into
-        # should_skip_allreduce_across_dp_group in a future refactor.
-        skip_dp_metadata_sync = should_skip_allreduce_across_dp_group(
-            self.vllm_config, includes_draft_vote=True
-        ) and not requires_lmhead_dp_sync(self.vllm_config)
-        dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True
-        with dp_coordination_context:
+        with self._dp_metadata_coordination():
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
             try:
                 output = super().execute_model(
@@ -1248,7 +1284,12 @@ class NPUModelRunner(GPUModelRunner):
         # Some attention backends like FA3 require query_start_loc to be non-decreasing.
         query_start_loc_np[num_reqs + 1 :] = num_tokens
 
-        if batch_desc.cg_mode == CUDAGraphMode.FULL and not adaptive_verification_manager:
+        # Calibration can fall back to fixed draft counts after varlen graphs
+        # have been captured. Keep their input layout independent of budgeting.
+        uses_varlen_decode_graph = getattr(
+            getattr(self, "cudagraph_manager", None), "varlen_decode", adaptive_verification_manager is not None
+        )
+        if batch_desc.cg_mode == CUDAGraphMode.FULL and not uses_varlen_decode_graph:
             # This is only required for vllm-ascend.
             query_start_loc_np, num_reqs_padded = self._pad_query_start_loc_for_fia(
                 num_tokens_after_padding,
@@ -1293,7 +1334,7 @@ class NPUModelRunner(GPUModelRunner):
                     total_num_draft_tokens,
                 )
 
-        if self.use_fia and adaptive_verification_manager:
+        if self.use_fia and uses_varlen_decode_graph:
             if batch_desc.cg_mode == CUDAGraphMode.FULL:
                 query_start_loc_np, num_reqs_padded = self._pad_adaptive_query_start_loc_for_fia(
                     num_tokens_after_padding,
@@ -1302,8 +1343,9 @@ class NPUModelRunner(GPUModelRunner):
                     query_start_loc_np,
                 )
 
-            query_start_loc = self.input_buffers.query_start_loc
-            async_copy_to_gpu(query_start_loc_np, out=query_start_loc)
+            if batch_desc.cg_mode == CUDAGraphMode.FULL or adaptive_verification_active:
+                query_start_loc = self.input_buffers.query_start_loc
+                async_copy_to_gpu(query_start_loc_np, out=query_start_loc)
 
         if num_draft_tokens_per_req is not None:
             expanded_idx_mapping, expanded_local_pos = expand_idx_mapping(
@@ -1454,15 +1496,13 @@ class NPUModelRunner(GPUModelRunner):
             input_batch,
             valid_state_slots=valid_state_slots,
         )
-        prepare_v41_dummy_ring_state(self, input_batch.num_reqs)
-        slot_mappings = self._maybe_extend_slot_mappings(input_batch, slot_mappings)
+        if vllm_version_is("0.34.0") and input_batch.num_tokens_after_padding > input_batch.num_tokens:
+            # The release parent requests only the logical token count.
+            provider = self.pcp_manager or self.block_tables
+            slot_mappings = provider.get_dummy_slot_mappings(input_batch.num_tokens_after_padding)
+        input_batch.valid_dummy_state_slots = valid_state_slots
+        input_batch.c2_calibration = getattr(self, "_c2_calibration", False)
         return block_tables, slot_mappings
-
-    def _maybe_extend_slot_mappings(self, input_batch: AscendInputBatch, slot_mappings: torch.Tensor) -> torch.Tensor:
-        if input_batch.num_tokens_after_padding > input_batch.num_tokens:
-            # The parent already filled the entire persistent slot buffer.
-            slot_mappings = self.block_tables.slot_mappings[:, : input_batch.num_tokens_after_padding]
-        return slot_mappings
 
     def _lmhead_tp_max_num_logits(self) -> int:
         """Logits row capacity every rank agrees on (config-derived:
@@ -1547,6 +1587,19 @@ class NPUModelRunner(GPUModelRunner):
         finally:
             self.input_buffers.dummy_num_tokens = previous_dummy_tokens
 
+    @contextmanager
+    def _runtime_idle_dp_context(self, enabled: bool):
+        model_state = getattr(self, "model_state", None)
+        if model_state is None or not enabled:
+            yield
+            return
+        previous = getattr(model_state, "is_runtime_idle_dp_run", False)
+        model_state.is_runtime_idle_dp_run = True
+        try:
+            yield
+        finally:
+            model_state.is_runtime_idle_dp_run = previous
+
     @step_eplb_after(is_dummy=True)
     def _dummy_run(
         self,
@@ -1557,12 +1610,12 @@ class NPUModelRunner(GPUModelRunner):
         context_len: int = 0,
         skip_eplb: bool = False,
         is_profile: bool = False,
+        is_idle_dp: bool = False,
         **kwargs,
     ):
         """Balanced dummy routing for adaptive-verification profiling; EPLB
         steps via ``step_eplb_after`` (#17233). The lmhead TP join lives in the
         ``execute_model`` tail — joining after ``super()._dummy_run`` deadlocks."""
-        skip_ring = bool(kwargs.pop("skip_gdn_state_update", False))
         # An idle DP lockstep forward must keep recording: its experts
         # execute the tokens the other ranks dispatched, and gate-clearing
         # the forward would drop exactly that load from the rearrangement.
@@ -1582,7 +1635,7 @@ class NPUModelRunner(GPUModelRunner):
         with (
             # Preserve scheduled query tokens before PIECEWISE graph padding.
             self._preserve_dummy_query_tokens(num_tokens, uniform_decode),
-            skip_ring_state_update(skip_ring),
+            self._runtime_idle_dp_context(is_idle_dp),
             load_balance_ctx,
             recording_ctx,
         ):
